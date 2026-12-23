@@ -46,6 +46,7 @@
 #define UTIL_SRX_TAG_LEARN_MAX_BITS	16U
 #define UTIL_SRX_TAG_LEARN_STREAK	8U
 #define UTIL_SRX_TAG_LEARN_MAX_SWITCH	4U
+#define UTIL_SRX_SOA_RETAIN_CAP		4096U
 
 static inline unsigned util_srx_popcount64(uint64_t x)
 {
@@ -251,11 +252,206 @@ static void util_srx_peer_hash_grow(struct util_srx_ctx *srx)
 	srx->peer_tag_hash_bits = new_bits;
 }
 
+static void util_srx_soa_compact(struct util_srx_ctx *srx)
+{
+	uint32_t r, w = 0;
+
+	for (r = srx->unexp_soa_head; r < srx->unexp_soa_len; r++) {
+		struct util_rx_entry *e = srx->unexp_soa_entries[r];
+
+		if (!e)
+			continue;
+		if (w != r) {
+			srx->unexp_soa_tags[w] = srx->unexp_soa_tags[r];
+			srx->unexp_soa_entries[w] = e;
+			e->unexp_soa_idx = w;
+		}
+		w++;
+	}
+	srx->unexp_soa_head = 0;
+	srx->unexp_soa_len = w;
+	srx->unexp_soa_dead = 0;
+}
+
+static bool util_srx_soa_ensure_cap(struct util_srx_ctx *srx, uint32_t need)
+{
+	uint32_t new_cap;
+	uint64_t *nt;
+	struct util_rx_entry **ne;
+
+	if (need <= srx->unexp_soa_cap)
+		return true;
+
+	new_cap = srx->unexp_soa_cap ? srx->unexp_soa_cap : 256;
+	while (new_cap < need) {
+		if (new_cap > (UINT32_MAX >> 1))
+			return false;
+		new_cap <<= 1;
+	}
+
+	nt = malloc(sizeof(*nt) * new_cap);
+	if (!nt)
+		return false;
+
+	ne = malloc(sizeof(*ne) * new_cap);
+	if (!ne) {
+		free(nt);
+		return false;
+	}
+
+	if (srx->unexp_soa_len > 0) {
+		memcpy(nt, srx->unexp_soa_tags,
+		       sizeof(*nt) * srx->unexp_soa_len);
+		memcpy(ne, srx->unexp_soa_entries,
+		       sizeof(*ne) * srx->unexp_soa_len);
+	}
+	free(srx->unexp_soa_tags);
+	free(srx->unexp_soa_entries);
+	srx->unexp_soa_tags = nt;
+	srx->unexp_soa_entries = ne;
+	srx->unexp_soa_cap = new_cap;
+	return true;
+}
+
+static bool util_srx_soa_build(struct util_srx_ctx *srx)
+{
+	struct util_rx_entry *entry;
+	uint32_t n = 0;
+
+	if (srx->unspec_unexp_tag_cnt > (UINT32_MAX >> 1))
+		return false;
+
+	srx->unexp_soa_head = 0;
+	srx->unexp_soa_len = 0;
+	srx->unexp_soa_dead = 0;
+	if (!util_srx_soa_ensure_cap(srx,
+				     (uint32_t)srx->unspec_unexp_tag_cnt))
+		return false;
+
+	dlist_foreach_container(&srx->unspec_unexp_tag_queue,
+				struct util_rx_entry, entry, d_entry) {
+		srx->unexp_soa_tags[n] = entry->peer_entry.tag;
+		srx->unexp_soa_entries[n] = entry;
+		entry->unexp_soa_idx = n;
+		n++;
+	}
+	srx->unexp_soa_head = 0;
+	srx->unexp_soa_len = n;
+	srx->unexp_soa_dead = 0;
+	srx->unexp_soa_active = true;
+	return true;
+}
+
+static void util_srx_soa_append(struct util_srx_ctx *srx,
+				struct util_rx_entry *entry)
+{
+	if (srx->unexp_soa_len == srx->unexp_soa_cap) {
+		if (srx->unexp_soa_dead > 0 || srx->unexp_soa_head > 0)
+			util_srx_soa_compact(srx);
+		if (srx->unexp_soa_len == srx->unexp_soa_cap &&
+		    !util_srx_soa_ensure_cap(srx, srx->unexp_soa_len + 1)) {
+			srx->unexp_soa_active = false;
+			srx->unexp_soa_head = 0;
+			srx->unexp_soa_len = 0;
+			srx->unexp_soa_dead = 0;
+			entry->unexp_soa_idx = UTIL_SRX_SOA_IDX_NONE;
+			return;
+		}
+	}
+
+	entry->unexp_soa_idx = srx->unexp_soa_len;
+	srx->unexp_soa_tags[srx->unexp_soa_len] = entry->peer_entry.tag;
+	srx->unexp_soa_entries[srx->unexp_soa_len] = entry;
+	srx->unexp_soa_len++;
+}
+
+static void util_srx_soa_remove(struct util_srx_ctx *srx,
+				struct util_rx_entry *entry)
+{
+	uint32_t idx = entry->unexp_soa_idx;
+
+	assert(idx < srx->unexp_soa_len);
+	assert(srx->unexp_soa_entries[idx] == entry);
+
+	srx->unexp_soa_entries[idx] = NULL;
+	entry->unexp_soa_idx = UTIL_SRX_SOA_IDX_NONE;
+	srx->unexp_soa_dead++;
+
+	if (idx == srx->unexp_soa_head) {
+		while (srx->unexp_soa_head < srx->unexp_soa_len &&
+		       srx->unexp_soa_entries[srx->unexp_soa_head] == NULL) {
+			srx->unexp_soa_head++;
+			srx->unexp_soa_dead--;
+		}
+		if (srx->unexp_soa_head == srx->unexp_soa_len) {
+			srx->unexp_soa_head = 0;
+			srx->unexp_soa_len = 0;
+			srx->unexp_soa_dead = 0;
+			srx->unexp_soa_active = false;
+			/* Release oversized arrays after a freak storm once
+			 * empty; smaller buffers stay warm for reuse. */
+			if (OFI_UNLIKELY(srx->unexp_soa_cap >
+					 UTIL_SRX_SOA_RETAIN_CAP)) {
+				free(srx->unexp_soa_tags);
+				free(srx->unexp_soa_entries);
+				srx->unexp_soa_tags = NULL;
+				srx->unexp_soa_entries = NULL;
+				srx->unexp_soa_cap = 0;
+			}
+		}
+	} else if (srx->unexp_soa_dead >= 64 &&
+		   srx->unexp_soa_dead * 2 >=
+		   (srx->unexp_soa_len - srx->unexp_soa_head)) {
+		util_srx_soa_compact(srx);
+	}
+}
+
+/*
+ * Scan the contiguous tag array in 8-tag (64-byte cache-line) chunks using a
+ * same-width uint64_t reduction without an inner early exit. Compilers
+ * auto-vectorize this cleanly under target-arch SIMD (AVX2, AVX-512, NEON)
+ * while remaining 100% portable C.
+ */
+static struct util_rx_entry *util_srx_soa_scan(struct util_srx_ctx *srx,
+					       uint64_t tag, uint64_t ignore)
+{
+	const uint64_t *tags = srx->unexp_soa_tags;
+	struct util_rx_entry *const *entries = srx->unexp_soa_entries;
+	uint32_t i = srx->unexp_soa_head;
+	uint32_t len = srx->unexp_soa_len;
+	uint64_t mask = ~ignore;
+	uint64_t masked_tag = tag & mask;
+
+	for (; i + 8 <= len; i += 8) {
+		const uint64_t *t = tags + i;
+		uint64_t hit = 0;
+		uint32_t k;
+
+		for (k = 0; k < 8; k++)
+			hit |= ((t[k] & mask) == masked_tag) ? ~0ULL : 0ULL;
+
+		if (OFI_UNLIKELY(hit != 0)) {
+			for (k = 0; k < 8; k++) {
+				if ((t[k] & mask) == masked_tag &&
+				    entries[i + k])
+					return entries[i + k];
+			}
+		}
+	}
+
+	for (; i < len; i++) {
+		if ((tags[i] & mask) == masked_tag && entries[i])
+			return entries[i];
+	}
+	return NULL;
+}
+
 static void util_unspec_tag_add(struct util_srx_ctx *srx,
 				struct util_rx_entry *entry)
 {
 	dlist_insert_tail(&entry->d_entry, &srx->unspec_unexp_tag_queue);
 	srx->unspec_unexp_tag_cnt++;
+	entry->unexp_soa_idx = UTIL_SRX_SOA_IDX_NONE;
 
 	if (OFI_LIKELY(srx->unexp_tag_hash_active)) {
 		size_t b = util_srx_tag_bucket(entry->peer_entry.tag,
@@ -271,6 +467,9 @@ static void util_unspec_tag_add(struct util_srx_ctx *srx,
 				UTIL_SRX_TAG_INDEX_THRESHOLD)) {
 		util_srx_unspec_hash_promote(srx);
 	}
+
+	if (OFI_UNLIKELY(srx->unexp_soa_active))
+		util_srx_soa_append(srx, entry);
 }
 
 static void util_unspec_tag_remove(struct util_srx_ctx *srx,
@@ -287,6 +486,9 @@ static void util_unspec_tag_remove(struct util_srx_ctx *srx,
 		if (srx->unspec_unexp_tag_cnt == 0)
 			srx->unexp_tag_hash_active = false;
 	}
+
+	if (OFI_UNLIKELY(srx->unexp_soa_active))
+		util_srx_soa_remove(srx, entry);
 }
 
 static void util_peer_tag_add(struct util_srx_ctx *srx,
@@ -1110,6 +1312,15 @@ static struct util_rx_entry *util_search_unspec_tag(struct util_srx_ctx *srx,
 		return NULL;
 	}
 
+	if (srx->unexp_soa_active ||
+	    (srx->unspec_unexp_tag_cnt >= UTIL_SRX_TAG_INDEX_THRESHOLD &&
+	     util_srx_soa_build(srx))) {
+		rx_entry = util_srx_soa_scan(srx, tag, ignore);
+		if (rx_entry && remove)
+			util_unspec_tag_remove(srx, rx_entry);
+		return rx_entry;
+	}
+
 	dlist_foreach_container(&srx->unspec_unexp_tag_queue,
 				struct util_rx_entry, rx_entry, d_entry) {
 		if (!ofi_match_tag(tag, ignore, rx_entry->peer_entry.tag))
@@ -1544,6 +1755,8 @@ int util_srx_close(struct fid *fid)
 
 	free(srx->unexp_tag_hash);
 	free(srx->peer_tag_hash);
+	free(srx->unexp_soa_tags);
+	free(srx->unexp_soa_entries);
 
 	ofi_array_destroy(&srx->src_unexp_peers);
 

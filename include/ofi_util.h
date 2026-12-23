@@ -1337,7 +1337,12 @@ struct util_rx_entry {
 		};
 		struct dlist_entry	tag_hash_entry;
 	};
-	int			multi_recv_ref;
+	/* Multi-recv posted entries use multi_recv_ref; queued unexpected
+	 * tagged entries use unexp_soa_idx (mutually exclusive lifecycles). */
+	union {
+		int			multi_recv_ref;
+		uint32_t		unexp_soa_idx;
+	};
 	enum util_rx_entry_status	status;
 	/* extra memory allocated at the end of each entry to hold iovecs and
 	 * MR descriptors. The amount of memory is determined by the provider's
@@ -1355,6 +1360,7 @@ typedef void(*ofi_update_func_t)(struct util_srx_ctx *srx,
 #define UTIL_SRX_TAG_HASH_INIT_BITS	8U
 #define UTIL_SRX_TAG_HASH_MAX_BITS	13U
 #define UTIL_SRX_TAG_INDEX_THRESHOLD	8U
+#define UTIL_SRX_SOA_IDX_NONE		UINT32_MAX
 
 struct util_unexp_peer {
 	struct dlist_entry	entry;
@@ -1393,6 +1399,14 @@ struct util_srx_ctx {
 	uint8_t			unexp_tag_cand_streak;
 	uint8_t			unexp_tag_learn_cnt;
 	bool			unexp_tag_hash_active;
+
+	uint64_t		*unexp_soa_tags;
+	struct util_rx_entry	**unexp_soa_entries;
+	uint32_t		unexp_soa_head;
+	uint32_t		unexp_soa_len;
+	uint32_t		unexp_soa_cap;
+	uint32_t		unexp_soa_dead;
+	bool			unexp_soa_active;
 
 	struct dlist_entry	unexp_peers;
 	struct ofi_dyn_arr	src_unexp_peers;
