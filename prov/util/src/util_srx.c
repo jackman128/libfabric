@@ -30,11 +30,314 @@
  * SOFTWARE.
  */
 
+#include <stdint.h>
 #include <stdlib.h>
 
 #include "ofi_enosys.h"
 #include "ofi_iov.h"
 #include "ofi_util.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define util_srx_prefetch(addr) __builtin_prefetch((addr), 0, 3)
+#else
+#define util_srx_prefetch(addr) ((void)(addr))
+#endif
+
+#define UTIL_SRX_TAG_LEARN_MAX_BITS	16U
+#define UTIL_SRX_TAG_LEARN_STREAK	8U
+#define UTIL_SRX_TAG_LEARN_MAX_SWITCH	4U
+
+static inline unsigned util_srx_popcount64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return (unsigned)__builtin_popcountll(x);
+#else
+	unsigned c = 0;
+
+	while (x) {
+		x &= x - 1;
+		c++;
+	}
+	return c;
+#endif
+}
+
+static inline size_t util_srx_tag_bucket(uint64_t tag, uint64_t ignore_mask,
+					 size_t bits)
+{
+	uint64_t key = tag & ~ignore_mask;
+
+	return (size_t)((key * 11400714819323198485ULL) >> (64 - bits));
+}
+
+static inline size_t util_srx_peer_tag_bucket(fi_addr_t addr, uint64_t tag,
+					      uint64_t ignore_mask, size_t bits)
+{
+	uint64_t k = (tag & ~ignore_mask) ^
+		     ((uint64_t)addr * 11400714819323198485ULL);
+
+	return (size_t)((k * 11400714819323198485ULL) >> (64 - bits));
+}
+
+static struct dlist_entry *util_srx_alloc_hash(size_t bits)
+{
+	struct dlist_entry *tbl;
+	size_t i, sz = (size_t)1 << bits;
+
+	tbl = malloc(sizeof(*tbl) * sz);
+	if (!tbl)
+		return NULL;
+
+	/* Initializing every bucket head also pretouches the backing pages
+	 * so subsequent hot-path lookups avoid minor page faults. */
+	for (i = 0; i < sz; i++)
+		dlist_init(&tbl[i]);
+	return tbl;
+}
+
+static void util_srx_unspec_hash_rehash(struct util_srx_ctx *srx)
+{
+	struct util_rx_entry *entry;
+	size_t i, sz = (size_t)1 << srx->unexp_tag_hash_bits;
+	size_t b;
+
+	for (i = 0; i < sz; i++)
+		dlist_init(&srx->unexp_tag_hash[i]);
+
+	dlist_foreach_container(&srx->unspec_unexp_tag_queue,
+				struct util_rx_entry, entry, d_entry) {
+		b = util_srx_tag_bucket(entry->peer_entry.tag,
+					srx->unexp_tag_hash_ignore,
+					srx->unexp_tag_hash_bits);
+		dlist_insert_tail(&entry->tag_hash_entry,
+				  &srx->unexp_tag_hash[b]);
+	}
+}
+
+static void util_srx_unspec_hash_promote(struct util_srx_ctx *srx)
+{
+	struct util_rx_entry *entry;
+	size_t b;
+
+	if (!srx->unexp_tag_hash) {
+		srx->unexp_tag_hash =
+			util_srx_alloc_hash(UTIL_SRX_TAG_HASH_INIT_BITS);
+		if (!srx->unexp_tag_hash)
+			return;
+		srx->unexp_tag_hash_bits = UTIL_SRX_TAG_HASH_INIT_BITS;
+	}
+
+	/* All buckets are guaranteed empty whenever unexp_tag_hash_active is
+	 * false (entries are unlinked on remove before cnt reaches 0), so
+	 * re-promotion only inserts the ~8 queued entries in O(threshold). */
+	dlist_foreach_container(&srx->unspec_unexp_tag_queue,
+				struct util_rx_entry, entry, d_entry) {
+		b = util_srx_tag_bucket(entry->peer_entry.tag,
+					srx->unexp_tag_hash_ignore,
+					srx->unexp_tag_hash_bits);
+		dlist_insert_tail(&entry->tag_hash_entry,
+				  &srx->unexp_tag_hash[b]);
+	}
+	srx->unexp_tag_hash_active = true;
+}
+
+static void util_srx_unspec_hash_grow(struct util_srx_ctx *srx)
+{
+	struct dlist_entry *new_tbl;
+	struct util_rx_entry *entry;
+	size_t new_bits, b;
+
+	if (srx->unexp_tag_hash_bits >= UTIL_SRX_TAG_HASH_MAX_BITS)
+		return;
+
+	new_bits = srx->unexp_tag_hash_bits + 1;
+	new_tbl = util_srx_alloc_hash(new_bits);
+	if (!new_tbl)
+		return;
+
+	/* Reinsert in canonical FIFO order from unspec_unexp_tag_queue. */
+	dlist_foreach_container(&srx->unspec_unexp_tag_queue,
+				struct util_rx_entry, entry, d_entry) {
+		b = util_srx_tag_bucket(entry->peer_entry.tag,
+					srx->unexp_tag_hash_ignore, new_bits);
+		dlist_insert_tail(&entry->tag_hash_entry, &new_tbl[b]);
+	}
+	free(srx->unexp_tag_hash);
+	srx->unexp_tag_hash = new_tbl;
+	srx->unexp_tag_hash_bits = new_bits;
+}
+
+static void util_srx_peer_hash_rehash(struct util_srx_ctx *srx)
+{
+	struct util_unexp_peer *peer;
+	struct util_rx_entry *entry;
+	size_t i, sz = (size_t)1 << srx->peer_tag_hash_bits;
+	size_t b;
+
+	for (i = 0; i < sz; i++)
+		dlist_init(&srx->peer_tag_hash[i]);
+
+	dlist_foreach_container(&srx->unexp_peers, struct util_unexp_peer,
+				peer, entry) {
+		dlist_foreach_container(&peer->tag_queue, struct util_rx_entry,
+					entry, d_entry) {
+			b = util_srx_peer_tag_bucket(entry->peer_entry.addr,
+						     entry->peer_entry.tag,
+						     srx->peer_tag_hash_ignore,
+						     srx->peer_tag_hash_bits);
+			dlist_insert_tail(&entry->tag_hash_entry,
+					  &srx->peer_tag_hash[b]);
+		}
+	}
+}
+
+static void util_srx_peer_hash_promote(struct util_srx_ctx *srx)
+{
+	struct util_unexp_peer *peer;
+	struct util_rx_entry *entry;
+	size_t b;
+
+	if (!srx->peer_tag_hash) {
+		srx->peer_tag_hash =
+			util_srx_alloc_hash(UTIL_SRX_TAG_HASH_INIT_BITS);
+		if (!srx->peer_tag_hash)
+			return;
+		srx->peer_tag_hash_bits = UTIL_SRX_TAG_HASH_INIT_BITS;
+	}
+
+	dlist_foreach_container(&srx->unexp_peers, struct util_unexp_peer,
+				peer, entry) {
+		dlist_foreach_container(&peer->tag_queue, struct util_rx_entry,
+					entry, d_entry) {
+			b = util_srx_peer_tag_bucket(entry->peer_entry.addr,
+						     entry->peer_entry.tag,
+						     srx->peer_tag_hash_ignore,
+						     srx->peer_tag_hash_bits);
+			dlist_insert_tail(&entry->tag_hash_entry,
+					  &srx->peer_tag_hash[b]);
+		}
+	}
+	srx->peer_tag_hash_active = true;
+}
+
+static void util_srx_peer_hash_grow(struct util_srx_ctx *srx)
+{
+	struct dlist_entry *new_tbl;
+	struct util_unexp_peer *peer;
+	struct util_rx_entry *entry;
+	size_t new_bits, b;
+
+	if (srx->peer_tag_hash_bits >= UTIL_SRX_TAG_HASH_MAX_BITS)
+		return;
+
+	new_bits = srx->peer_tag_hash_bits + 1;
+	new_tbl = util_srx_alloc_hash(new_bits);
+	if (!new_tbl)
+		return;
+
+	dlist_foreach_container(&srx->unexp_peers, struct util_unexp_peer,
+				peer, entry) {
+		dlist_foreach_container(&peer->tag_queue, struct util_rx_entry,
+					entry, d_entry) {
+			b = util_srx_peer_tag_bucket(entry->peer_entry.addr,
+						     entry->peer_entry.tag,
+						     srx->peer_tag_hash_ignore,
+						     new_bits);
+			dlist_insert_tail(&entry->tag_hash_entry, &new_tbl[b]);
+		}
+	}
+	free(srx->peer_tag_hash);
+	srx->peer_tag_hash = new_tbl;
+	srx->peer_tag_hash_bits = new_bits;
+}
+
+static void util_unspec_tag_add(struct util_srx_ctx *srx,
+				struct util_rx_entry *entry)
+{
+	dlist_insert_tail(&entry->d_entry, &srx->unspec_unexp_tag_queue);
+	srx->unspec_unexp_tag_cnt++;
+
+	if (OFI_LIKELY(srx->unexp_tag_hash_active)) {
+		size_t b = util_srx_tag_bucket(entry->peer_entry.tag,
+					       srx->unexp_tag_hash_ignore,
+					       srx->unexp_tag_hash_bits);
+
+		dlist_insert_tail(&entry->tag_hash_entry,
+				  &srx->unexp_tag_hash[b]);
+		if (OFI_UNLIKELY(srx->unspec_unexp_tag_cnt >
+				 ((size_t)1 << srx->unexp_tag_hash_bits)))
+			util_srx_unspec_hash_grow(srx);
+	} else if (OFI_UNLIKELY(srx->unspec_unexp_tag_cnt >=
+				UTIL_SRX_TAG_INDEX_THRESHOLD)) {
+		util_srx_unspec_hash_promote(srx);
+	}
+}
+
+static void util_unspec_tag_remove(struct util_srx_ctx *srx,
+				   struct util_rx_entry *entry)
+{
+	assert(srx->unspec_unexp_tag_cnt > 0);
+	dlist_remove(&entry->d_entry);
+	srx->unspec_unexp_tag_cnt--;
+
+	if (srx->unexp_tag_hash_active) {
+		dlist_remove(&entry->tag_hash_entry);
+		/* Deactivate when empty (all buckets are now empty; zero free
+		 * or dlist_init cost) so small future bursts stay on dlist. */
+		if (srx->unspec_unexp_tag_cnt == 0)
+			srx->unexp_tag_hash_active = false;
+	}
+}
+
+static void util_peer_tag_add(struct util_srx_ctx *srx,
+			      struct util_unexp_peer *peer,
+			      struct util_rx_entry *entry)
+{
+	peer->addr = entry->peer_entry.addr;
+	dlist_insert_tail(&entry->d_entry, &peer->tag_queue);
+	peer->tag_cnt++;
+	if (!peer->cnt++)
+		dlist_insert_tail(&peer->entry, &srx->unexp_peers);
+	srx->peer_unexp_tag_cnt++;
+
+	if (OFI_LIKELY(srx->peer_tag_hash_active)) {
+		size_t b = util_srx_peer_tag_bucket(entry->peer_entry.addr,
+						    entry->peer_entry.tag,
+						    srx->peer_tag_hash_ignore,
+						    srx->peer_tag_hash_bits);
+
+		dlist_insert_tail(&entry->tag_hash_entry,
+				  &srx->peer_tag_hash[b]);
+		if (OFI_UNLIKELY(srx->peer_unexp_tag_cnt >
+				 ((size_t)1 << srx->peer_tag_hash_bits)))
+			util_srx_peer_hash_grow(srx);
+	} else if (OFI_UNLIKELY(srx->peer_unexp_tag_cnt >=
+				UTIL_SRX_TAG_INDEX_THRESHOLD)) {
+		util_srx_peer_hash_promote(srx);
+	}
+}
+
+static void util_peer_tag_remove(struct util_srx_ctx *srx,
+				 struct util_unexp_peer *peer,
+				 struct util_rx_entry *entry)
+{
+	assert(peer->tag_cnt > 0);
+	assert(srx->peer_unexp_tag_cnt > 0);
+	dlist_remove(&entry->d_entry);
+	peer->tag_cnt--;
+	srx->peer_unexp_tag_cnt--;
+	if (srx->peer_tag_hash_active) {
+		dlist_remove(&entry->tag_hash_entry);
+		if (srx->peer_unexp_tag_cnt == 0)
+			srx->peer_tag_hash_active = false;
+	}
+
+	if (!--peer->cnt) {
+		assert(slist_empty(&peer->msg_queue) &&
+		       dlist_empty(&peer->tag_queue));
+		dlist_remove(&peer->entry);
+	}
+}
 
 static struct util_rx_entry *util_alloc_rx_entry(struct util_srx_ctx *srx)
 {
@@ -377,17 +680,12 @@ static int util_queue_tag(struct fi_peer_rx_entry *rx_entry)
 	util_entry->status = RX_ENTRY_UNEXP;
 	ofi_genlock_lock(&srx_ctx->unexp_lock);
 	if (!srx_ctx->dir_recv || rx_entry->addr == FI_ADDR_UNSPEC) {
-		dlist_insert_tail(&util_entry->d_entry,
-				  &srx_ctx->unspec_unexp_tag_queue);
+		util_unspec_tag_add(srx_ctx, util_entry);
 	} else {
 		unexp_peer = ofi_array_at(&srx_ctx->src_unexp_peers,
 					  rx_entry->addr);
 		assert(unexp_peer);
-		slist_insert_tail(&util_entry->s_entry, &unexp_peer->tag_queue);
-		if (!unexp_peer->cnt++)
-			dlist_insert_tail(&unexp_peer->entry,
-					  &srx_ctx->unexp_peers);
-
+		util_peer_tag_add(srx_ctx, unexp_peer, util_entry);
 	}
 	ofi_genlock_unlock(&srx_ctx->unexp_lock);
 	return FI_SUCCESS;
@@ -426,23 +724,29 @@ static void util_free_entry(struct fi_peer_rx_entry *entry)
 		ofi_genlock_lock(&srx->unexp_lock);
 		if (!srx->dir_recv ||
 		    util_entry->peer_entry.addr == FI_ADDR_UNSPEC) {
-			dlist_remove(&util_entry->d_entry);
+			if (util_entry->peer_entry.flags & FI_TAGGED)
+				util_unspec_tag_remove(srx, util_entry);
+			else
+				dlist_remove(&util_entry->d_entry);
 		} else {
 			unexp_peer = ofi_array_at(&srx->src_unexp_peers,
 						  util_entry->peer_entry.addr);
-			queue = util_entry->peer_entry.flags & FI_TAGGED ?
-					&unexp_peer->tag_queue :
-					&unexp_peer->msg_queue;
+			if (util_entry->peer_entry.flags & FI_TAGGED) {
+				util_peer_tag_remove(srx, unexp_peer,
+						     util_entry);
+			} else {
+				queue = &unexp_peer->msg_queue;
+				slist_foreach(queue, item, prev) {
+					if ((struct util_rx_entry *) item ==
+					    util_entry)
+						slist_remove(queue, item, prev);
+				}
 
-			slist_foreach(queue, item, prev) {
-				if ((struct util_rx_entry *) item == util_entry)
-					slist_remove(queue, item, prev);
-			}
-
-			if (!--unexp_peer->cnt) {
-				assert(slist_empty(&unexp_peer->msg_queue) &&
-				       slist_empty(&unexp_peer->tag_queue));
-				dlist_remove(&unexp_peer->entry);
+				if (!--unexp_peer->cnt) {
+					assert(slist_empty(&unexp_peer->msg_queue) &&
+					       dlist_empty(&unexp_peer->tag_queue));
+					dlist_remove(&unexp_peer->entry);
+				}
 			}
 		}
 		ofi_genlock_unlock(&srx->unexp_lock);
@@ -492,14 +796,11 @@ static void util_foreach_unspec(struct fid_peer_srx *srx,
 		    !srx_ctx->dir_recv)
 			continue;
 
-		dlist_remove(&rx_entry->d_entry);
+		util_unspec_tag_remove(srx_ctx, rx_entry);
 		unexp_peer = ofi_array_at(&srx_ctx->src_unexp_peers,
 					  rx_entry->peer_entry.addr);
 		assert(unexp_peer);
-		slist_insert_tail(&rx_entry->s_entry, &unexp_peer->tag_queue);
-		if (!unexp_peer->cnt++)
-			dlist_insert_tail(&unexp_peer->entry,
-					  &srx_ctx->unexp_peers);
+		util_peer_tag_add(srx_ctx, unexp_peer, rx_entry);
 	}
 	ofi_genlock_unlock(&srx_ctx->unexp_lock);
 }
@@ -661,28 +962,161 @@ out:
 	return ret;
 }
 
-static struct util_rx_entry *util_search_peer_tag(struct util_unexp_peer *peer,
+static void util_srx_peer_learn_mask(struct util_srx_ctx *srx, uint64_t ignore)
+{
+	if (ignore == ~0ULL || !srx->peer_unexp_tag_cnt)
+		return;
+
+	/* Streak-based learning of a narrow protocol-bit ignore mask (e.g.
+	 * MPICH/OpenMPI setting protocol flags in ignore on exact MPI_Recv):
+	 * requires UTIL_SRX_TAG_LEARN_STREAK consecutive identical narrow masks
+	 * so a 1-off warmup probe cannot hijack the hash key, and caps total
+	 * switches per EP so alternating masks never thrash. */
+	if ((ignore & ~srx->peer_tag_hash_ignore) == 0) {
+		srx->peer_tag_cand_streak = 0;
+	} else if (srx->peer_tag_learn_cnt < UTIL_SRX_TAG_LEARN_MAX_SWITCH &&
+		   util_srx_popcount64(ignore) <= UTIL_SRX_TAG_LEARN_MAX_BITS) {
+		if (ignore == srx->peer_tag_cand_ignore) {
+			if (++srx->peer_tag_cand_streak >=
+			    UTIL_SRX_TAG_LEARN_STREAK) {
+				srx->peer_tag_hash_ignore = ignore;
+				srx->peer_tag_cand_streak = 0;
+				srx->peer_tag_learn_cnt++;
+				if (srx->peer_tag_hash_active)
+					util_srx_peer_hash_rehash(srx);
+			}
+		} else {
+			srx->peer_tag_cand_ignore = ignore;
+			srx->peer_tag_cand_streak = 1;
+		}
+	}
+}
+
+static struct util_rx_entry *util_search_peer_tag(struct util_srx_ctx *srx,
+				struct util_unexp_peer *peer,
 				uint64_t tag, uint64_t ignore, bool remove)
 {
 	struct util_rx_entry *rx_entry;
-	struct slist_entry *item, *prev;
 
 	assert(peer);
-	if (slist_empty(&peer->tag_queue))
+	if (dlist_empty(&peer->tag_queue))
 		return NULL;
 
-	slist_foreach(&peer->tag_queue, item, prev) {
-		rx_entry = (struct util_rx_entry *) item;
+	if (ignore == ~0ULL) {
+		rx_entry = container_of(peer->tag_queue.next,
+					struct util_rx_entry, d_entry);
+		if (remove)
+			util_peer_tag_remove(srx, peer, rx_entry);
+		return rx_entry;
+	}
+
+	/* Any query whose ignored bits are a subset of peer_tag_hash_ignore
+	 * (including ignore == 0 or ignore == peer_tag_hash_ignore) maps to
+	 * a single hash bucket. Skip hashing for shallow peers (< threshold)
+	 * so FI_ADDR_UNSPEC walks over 1-2 entry peers avoid bucket misses. */
+	if ((ignore & ~srx->peer_tag_hash_ignore) == 0 &&
+	    srx->peer_tag_hash_active &&
+	    peer->tag_cnt >= UTIL_SRX_TAG_INDEX_THRESHOLD) {
+		struct dlist_entry *bucket;
+		size_t b = util_srx_peer_tag_bucket(peer->addr, tag,
+						    srx->peer_tag_hash_ignore,
+						    srx->peer_tag_hash_bits);
+
+		bucket = &srx->peer_tag_hash[b];
+		util_srx_prefetch(bucket->next);
+		dlist_foreach_container(bucket, struct util_rx_entry, rx_entry,
+					tag_hash_entry) {
+			if (rx_entry->peer_entry.addr == peer->addr &&
+			    ofi_match_tag(tag, ignore,
+					  rx_entry->peer_entry.tag)) {
+				if (remove)
+					util_peer_tag_remove(srx, peer,
+							     rx_entry);
+				return rx_entry;
+			}
+		}
+		return NULL;
+	}
+
+	dlist_foreach_container(&peer->tag_queue, struct util_rx_entry,
+				rx_entry, d_entry) {
 		if (!ofi_match_tag(tag, ignore, rx_entry->peer_entry.tag))
 			continue;
 
-		if (remove) {
-			slist_remove(&peer->tag_queue, item, prev);
-			if (!--peer->cnt) {
-				assert(slist_empty(&peer->tag_queue));
-				dlist_remove(&peer->entry);
+		if (remove)
+			util_peer_tag_remove(srx, peer, rx_entry);
+		return rx_entry;
+	}
+	return NULL;
+}
+
+static struct util_rx_entry *util_search_unspec_tag(struct util_srx_ctx *srx,
+				uint64_t tag, uint64_t ignore, bool remove)
+{
+	struct util_rx_entry *rx_entry = NULL;
+
+	if (dlist_empty(&srx->unspec_unexp_tag_queue))
+		return NULL;
+
+	if (ignore == ~0ULL) {
+		rx_entry = container_of(srx->unspec_unexp_tag_queue.next,
+					struct util_rx_entry, d_entry);
+		if (remove)
+			util_unspec_tag_remove(srx, rx_entry);
+		return rx_entry;
+	}
+
+	/* Streak-based learning of a narrow protocol-bit ignore mask (e.g.
+	 * MPICH/OpenMPI setting protocol flags in ignore on exact MPI_Recv). */
+	if ((ignore & ~srx->unexp_tag_hash_ignore) == 0) {
+		srx->unexp_tag_cand_streak = 0;
+	} else if (srx->unexp_tag_learn_cnt < UTIL_SRX_TAG_LEARN_MAX_SWITCH &&
+		   util_srx_popcount64(ignore) <= UTIL_SRX_TAG_LEARN_MAX_BITS) {
+		if (ignore == srx->unexp_tag_cand_ignore) {
+			if (++srx->unexp_tag_cand_streak >=
+			    UTIL_SRX_TAG_LEARN_STREAK) {
+				srx->unexp_tag_hash_ignore = ignore;
+				srx->unexp_tag_cand_streak = 0;
+				srx->unexp_tag_learn_cnt++;
+				if (srx->unexp_tag_hash_active)
+					util_srx_unspec_hash_rehash(srx);
+			}
+		} else {
+			srx->unexp_tag_cand_ignore = ignore;
+			srx->unexp_tag_cand_streak = 1;
+		}
+	}
+
+	/* Any query whose ignored bits are a subset of unexp_tag_hash_ignore
+	 * (including ignore == 0 or ignore == unexp_tag_hash_ignore) maps to
+	 * a single hash bucket. */
+	if ((ignore & ~srx->unexp_tag_hash_ignore) == 0 &&
+	    srx->unexp_tag_hash_active) {
+		struct dlist_entry *bucket;
+		size_t b = util_srx_tag_bucket(tag, srx->unexp_tag_hash_ignore,
+					       srx->unexp_tag_hash_bits);
+
+		bucket = &srx->unexp_tag_hash[b];
+		util_srx_prefetch(bucket->next);
+		dlist_foreach_container(bucket, struct util_rx_entry, rx_entry,
+					tag_hash_entry) {
+			if (ofi_match_tag(tag, ignore,
+					  rx_entry->peer_entry.tag)) {
+				if (remove)
+					util_unspec_tag_remove(srx, rx_entry);
+				return rx_entry;
 			}
 		}
+		return NULL;
+	}
+
+	dlist_foreach_container(&srx->unspec_unexp_tag_queue,
+				struct util_rx_entry, rx_entry, d_entry) {
+		if (!ofi_match_tag(tag, ignore, rx_entry->peer_entry.tag))
+			continue;
+
+		if (remove)
+			util_unspec_tag_remove(srx, rx_entry);
 		return rx_entry;
 	}
 	return NULL;
@@ -696,23 +1130,18 @@ static struct util_rx_entry *util_search_unexp_tag(struct util_srx_ctx *srx,
 
 	if (addr == FI_ADDR_UNSPEC) {
 		ofi_genlock_lock(&srx->unexp_lock);
-		dlist_foreach_container(&srx->unspec_unexp_tag_queue,
-					struct util_rx_entry, rx_entry,
-					d_entry) {
-			if (!ofi_match_tag(tag, ignore,
-			    rx_entry->peer_entry.tag))
-				continue;
-
-			if (remove)
-				dlist_remove(&rx_entry->d_entry);
-
+		rx_entry = util_search_unspec_tag(srx, tag, ignore, remove);
+		if (rx_entry) {
 			ofi_genlock_unlock(&srx->unexp_lock);
 			return rx_entry;
 		}
 
+		if (!dlist_empty(&srx->unexp_peers))
+			util_srx_peer_learn_mask(srx, ignore);
+
 		dlist_foreach_container(&srx->unexp_peers,
 				struct util_unexp_peer, unexp_peer, entry) {
-			rx_entry = util_search_peer_tag(unexp_peer, tag,
+			rx_entry = util_search_peer_tag(srx, unexp_peer, tag,
 							ignore, remove);
 			if (rx_entry) {
 				ofi_genlock_unlock(&srx->unexp_lock);
@@ -724,7 +1153,8 @@ static struct util_rx_entry *util_search_unexp_tag(struct util_srx_ctx *srx,
 	}
 
 	ofi_genlock_lock(&srx->unexp_lock);
-	rx_entry = util_search_peer_tag(ofi_array_at(&srx->src_unexp_peers,
+	util_srx_peer_learn_mask(srx, ignore);
+	rx_entry = util_search_peer_tag(srx, ofi_array_at(&srx->src_unexp_peers,
 						     addr), tag, ignore, remove);
 	ofi_genlock_unlock(&srx->unexp_lock);
 	return rx_entry;
@@ -1078,10 +1508,12 @@ int util_srx_close(struct fid *fid)
 	while (!dlist_empty(&srx->unspec_unexp_tag_queue)) {
 		dlist_pop_front(&srx->unspec_unexp_tag_queue,
 				struct util_rx_entry, rx_entry, d_entry);
+		srx->unspec_unexp_tag_cnt--;
 		rx_entry->peer_entry.srx->peer_ops->discard_tag(
 							&rx_entry->peer_entry);
 		ofi_buf_free(rx_entry);
 	}
+	assert(!srx->unspec_unexp_tag_cnt);
 
 	while (!dlist_empty(&srx->unexp_peers)) {
 		dlist_pop_front(&srx->unexp_peers, struct util_unexp_peer,
@@ -1095,17 +1527,23 @@ int util_srx_close(struct fid *fid)
 			ofi_buf_free(rx_entry);
 			unexp_peer->cnt--;
 		}
-		while (!slist_empty(&unexp_peer->tag_queue)) {
-			rx_entry = container_of(slist_remove_head(
-				&unexp_peer->tag_queue), struct util_rx_entry,
-				s_entry);
+		while (!dlist_empty(&unexp_peer->tag_queue)) {
+			dlist_pop_front(&unexp_peer->tag_queue,
+					struct util_rx_entry, rx_entry,
+					d_entry);
 			rx_entry->peer_entry.srx->peer_ops->discard_tag(
 							&rx_entry->peer_entry);
 			ofi_buf_free(rx_entry);
+			unexp_peer->tag_cnt--;
+			srx->peer_unexp_tag_cnt--;
 			unexp_peer->cnt--;
 		}
-		assert(!unexp_peer->cnt);
+		assert(!unexp_peer->cnt && !unexp_peer->tag_cnt);
 	}
+	assert(!srx->peer_unexp_tag_cnt);
+
+	free(srx->unexp_tag_hash);
+	free(srx->peer_tag_hash);
 
 	ofi_array_destroy(&srx->src_unexp_peers);
 
@@ -1254,7 +1692,9 @@ static void util_srx_init_unexp_peer(struct ofi_dyn_arr *arr, void *item)
 	struct util_unexp_peer *unexp_peer = item;
 
 	slist_init(&unexp_peer->msg_queue);
-	slist_init(&unexp_peer->tag_queue);
+	dlist_init(&unexp_peer->tag_queue);
+	unexp_peer->addr = FI_ADDR_UNSPEC;
+	unexp_peer->tag_cnt = 0;
 	unexp_peer->cnt = 0;
 }
 

@@ -1328,8 +1328,15 @@ struct util_rx_entry {
 		struct slist_entry	s_entry;
 	};
 	struct fi_peer_rx_entry	peer_entry;
-	uint64_t		seq_no;
-	uint64_t		ignore;
+	/* Posted entries use {seq_no, ignore}; queued unexpected tagged entries
+	 * use tag_hash_entry (mutually exclusive lifecycles). */
+	union {
+		struct {
+			uint64_t	seq_no;
+			uint64_t	ignore;
+		};
+		struct dlist_entry	tag_hash_entry;
+	};
 	int			multi_recv_ref;
 	enum util_rx_entry_status	status;
 	/* extra memory allocated at the end of each entry to hold iovecs and
@@ -1345,10 +1352,16 @@ struct util_srx_ctx;
 typedef void(*ofi_update_func_t)(struct util_srx_ctx *srx,
 				 struct util_rx_entry *rx_entry);
 
+#define UTIL_SRX_TAG_HASH_INIT_BITS	8U
+#define UTIL_SRX_TAG_HASH_MAX_BITS	13U
+#define UTIL_SRX_TAG_INDEX_THRESHOLD	8U
+
 struct util_unexp_peer {
 	struct dlist_entry	entry;
 	struct slist		msg_queue;
-	struct slist		tag_queue;
+	struct dlist_entry	tag_queue;
+	fi_addr_t		addr;
+	size_t			tag_cnt;
 	int			cnt;
 };
 
@@ -1371,9 +1384,26 @@ struct util_srx_ctx {
 
 	struct dlist_entry	unspec_unexp_msg_queue;
 	struct dlist_entry	unspec_unexp_tag_queue;
+	size_t			unspec_unexp_tag_cnt;
+
+	struct dlist_entry	*unexp_tag_hash;
+	size_t			unexp_tag_hash_bits;
+	uint64_t		unexp_tag_hash_ignore;
+	uint64_t		unexp_tag_cand_ignore;
+	uint8_t			unexp_tag_cand_streak;
+	uint8_t			unexp_tag_learn_cnt;
+	bool			unexp_tag_hash_active;
 
 	struct dlist_entry	unexp_peers;
 	struct ofi_dyn_arr	src_unexp_peers;
+	size_t			peer_unexp_tag_cnt;
+	struct dlist_entry	*peer_tag_hash;
+	size_t			peer_tag_hash_bits;
+	uint64_t		peer_tag_hash_ignore;
+	uint64_t		peer_tag_cand_ignore;
+	uint8_t			peer_tag_cand_streak;
+	uint8_t			peer_tag_learn_cnt;
+	bool			peer_tag_hash_active;
 
 	struct ofi_bufpool	*rx_pool;
 	struct ofi_genlock	*lock;

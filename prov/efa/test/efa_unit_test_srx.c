@@ -137,24 +137,26 @@ void test_efa_srx_foreach_unspec_skips_other_provider(void **state)
 	tag_entry_efa->peer_entry.srx = efa_srx;
 	tag_entry_efa->peer_entry.addr = FI_ADDR_UNSPEC;
 	tag_entry_efa->peer_entry.flags = FI_TAGGED | FI_RECV;
-	tag_entry_efa->status = RX_ENTRY_UNEXP;
+	tag_entry_efa->status = RX_ENTRY_UNEXP_UNQUEUED;
 
 	tag_entry_shm = (struct util_rx_entry *) ofi_buf_alloc(srx_ctx->rx_pool);
 	assert_non_null(tag_entry_shm);
 	tag_entry_shm->peer_entry.srx = shm_srx;
 	tag_entry_shm->peer_entry.addr = FI_ADDR_UNSPEC;
 	tag_entry_shm->peer_entry.flags = FI_TAGGED | FI_RECV;
-	tag_entry_shm->status = RX_ENTRY_UNEXP;
+	tag_entry_shm->status = RX_ENTRY_UNEXP_UNQUEUED;
 
 	/* Insert all entries into the unspec queues */
 	dlist_insert_tail(&msg_entry_efa->d_entry,
 			  &srx_ctx->unspec_unexp_msg_queue);
 	dlist_insert_tail(&msg_entry_shm->d_entry,
 			  &srx_ctx->unspec_unexp_msg_queue);
-	dlist_insert_tail(&tag_entry_efa->d_entry,
-			  &srx_ctx->unspec_unexp_tag_queue);
-	dlist_insert_tail(&tag_entry_shm->d_entry,
-			  &srx_ctx->unspec_unexp_tag_queue);
+	ofi_genlock_lock(srx_ctx->lock);
+	assert_int_equal(efa_srx->owner_ops->queue_tag(&tag_entry_efa->peer_entry),
+			 FI_SUCCESS);
+	assert_int_equal(shm_srx->owner_ops->queue_tag(&tag_entry_shm->peer_entry),
+			 FI_SUCCESS);
+	ofi_genlock_unlock(srx_ctx->lock);
 
 	assert_int_equal(efa_unit_test_get_dlist_length(
 				 &srx_ctx->unspec_unexp_msg_queue), 2);
